@@ -1,0 +1,44 @@
+[package]
+name = "proxykepler"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+brotli = "8"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+directories = "6"
+eframe = "0.37.0"
+egui_extras = { version = "0.37.0", features = ["image"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+epaint_default_fonts = { version = "0.37", features = ["monochrome_emoji_fonts"] }
+flate2 = "1"
+futures-util = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rcgen = { version = "0.14", features = ["x509-parser"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "stream"] }
+rfd = "0.18"
+rustls = "0.23"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+time = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "io-util", "time", "signal"] }
+tokio-rustls = "0.26"
+webpki-roots = "1"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
+
+[dev-dependencies]
+egui_kittest = { version = "0.37", features = ["eframe", "wgpu", "snapshot"] }

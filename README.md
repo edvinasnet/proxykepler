@@ -42,6 +42,13 @@ Quick test:
 curl -x http://127.0.0.1:9090 https://example.com
 ```
 
+## Data on disk
+
+Captured traffic lives in memory only. On disk (the config directory above): `settings.json`,
+the root CA + key, `proxykepler-bundle.pem`, and `maplocal/` response copies.
+**⚙ Settings › Data & privacy** clears traffic, deletes Map Local files, or deletes all data
+(including the CA in the keychain / system store) and quits.
+
 ## Shortcuts
 
 | Key | Action |

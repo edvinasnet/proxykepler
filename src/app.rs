@@ -183,6 +183,14 @@ enum Msg {
     Error(String),
     SysProxy(bool, Result<(), String>),
     Trusted(Option<bool>),
+    Wiped(Result<Vec<String>, String>),
+}
+
+/// Destructive data actions waiting for a confirmation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Confirm {
+    MapLocal,
+    All,
 }
 
 enum Action {
@@ -247,6 +255,10 @@ pub struct App {
     compose: Option<Compose>,
     filter_focus: bool,
     update: crate::update::UpdateState,
+    confirm: Option<Confirm>,
+    wiping: bool,
+    /// (files, bytes) in the config directory, measured when Settings opens.
+    data_usage: (u64, u64),
 }
 
 /// Editable copy of the settings while the Settings window is open.
@@ -323,6 +335,9 @@ impl App {
             compose: None,
             filter_focus: false,
             update: crate::update::UpdateState::default(),
+            confirm: None,
+            wiping: false,
+            data_usage: (0, 0),
         };
         app.start_server();
         app.check_trust(&cc.egui_ctx);
@@ -348,6 +363,9 @@ impl App {
 
     /// Push the edited settings to the proxy and disk.
     fn apply_settings(&mut self) {
+        if self.wiping {
+            return; // the config directory is being deleted
+        }
         *self.shared_settings.write().unwrap() = self.settings.clone();
         self.settings.save();
     }
@@ -362,6 +380,19 @@ impl App {
                 Msg::Toast(s) => self.toast(s, false),
                 Msg::Error(s) => self.toast(s, true),
                 Msg::Trusted(t) => self.ca_trusted = t,
+                Msg::Wiped(r) => {
+                    self.wiping = false;
+                    match r {
+                        Ok(notes) => {
+                            for n in notes {
+                                eprintln!("proxykepler: {n}");
+                            }
+                            // Nothing is left on disk; quit before anything writes again.
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(e) => self.toast(format!("Delete failed: {e}"), true),
+                    }
+                }
                 Msg::SysProxy(on, r) => {
                     self.sysproxy_busy = false;
                     match r {
@@ -1172,6 +1203,7 @@ impl App {
             s,
         });
         self.settings_open = true;
+        self.data_usage = crate::data::usage(&Settings::dir());
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
@@ -1180,6 +1212,8 @@ impl App {
         }
         let mut open = true;
         let mut apply = false;
+        let mut data_actions: Vec<Confirm> = Vec::new();
+        let mut clear_traffic = false;
         egui::Window::new("Settings").open(&mut open).collapsible(false).default_width(520.0).show(ctx, |ui| {
             let Some(d) = &mut self.settings_draft else { return };
             egui::Grid::new("settings_grid").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
@@ -1216,8 +1250,43 @@ impl App {
                 c[1].add(egui::TextEdit::multiline(&mut d.exclude).desired_rows(6).desired_width(f32::INFINITY).code_editor());
             });
             ui.add_space(8.0);
+            ui.separator();
+            ui.label(RichText::new("Data & privacy").strong());
+            ui.weak(
+                "Captured traffic is kept in memory only (never written to disk) and is gone when you quit. \
+                 On disk: settings, the root certificate + key, and Map Local response copies.",
+            );
+            let (files, bytes) = self.data_usage;
+            let ml = crate::data::usage(&crate::data::maplocal_dir());
             ui.horizontal(|ui| {
-                ui.weak(format!("Config: {}", Settings::dir().display()));
+                ui.weak(format!("{} — {files} files, {}", Settings::dir().display(), human_bytes(bytes)));
+                if ui.small_button("Show").clicked() {
+                    sysproxy::reveal(&self.ca.cert_path);
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Clear captured traffic").clicked() {
+                    clear_traffic = true;
+                }
+                if ui
+                    .add_enabled(ml.0 > 0, egui::Button::new(format!("Delete Map Local files ({})", ml.0)))
+                    .on_hover_text("Response copies made by right-click › Map Local, and the rules using them")
+                    .clicked()
+                {
+                    data_actions.push(Confirm::MapLocal);
+                }
+                let danger = ui.visuals().error_fg_color;
+                if ui
+                    .add_enabled(!self.wiping, egui::Button::new(RichText::new("Delete all data & quit…").color(danger)))
+                    .on_hover_text("Settings, rules, root certificate (also from the keychain), Map Local files")
+                    .clicked()
+                {
+                    data_actions.push(Confirm::All);
+                }
+            });
+            ui.weak("Exported HAR files and saved bodies are wherever you saved them — delete those yourself.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(theme::primary(ui, "Save")).clicked() {
                         apply = true;
@@ -1225,6 +1294,14 @@ impl App {
                 });
             });
         });
+        if clear_traffic {
+            self.store.clear();
+            ctx.forget_all_images();
+            self.toast("Captured traffic cleared", false);
+        }
+        if let Some(c) = data_actions.pop() {
+            self.confirm = Some(c);
+        }
         if apply && let Some(d) = self.settings_draft.take() {
             let mut s = d.s;
             match d.port.trim().parse::<u16>() {
@@ -1528,6 +1605,94 @@ impl App {
     }
 }
 
+impl App {
+    fn confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(c) = self.confirm else { return };
+        let (mut go, mut cancel) = (false, false);
+        let title = match c {
+            Confirm::MapLocal => "Delete Map Local files?",
+            Confirm::All => "Delete all proxykepler data?",
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                match c {
+                    Confirm::MapLocal => {
+                        ui.label(format!("Deletes {} and the rules that serve those files.", crate::data::maplocal_dir().display()));
+                    }
+                    Confirm::All => {
+                        ui.label("This removes everything proxykepler stored on this computer:");
+                        ui.label(format!(
+                            "• {} — settings, rules, root certificate and its private key, Map Local files\n\
+                             • the proxykepler CA in the {} (you may be asked for your password)\n\
+                             • captured traffic in memory; the system proxy is switched off",
+                            Settings::dir().display(),
+                            if cfg!(target_os = "macos") { "login keychain" } else { "system certificate store" }
+                        ));
+                        ui.add_space(4.0);
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            "The app quits afterwards. Next start creates a new certificate, which devices must trust again.",
+                        );
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if self.wiping {
+                        ui.spinner();
+                        ui.weak("Deleting…");
+                    } else {
+                        let label = if c == Confirm::All { "Delete everything & quit" } else { "Delete" };
+                        go = ui
+                            .add(egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(ui.visuals().error_fg_color))
+                            .clicked();
+                        cancel = ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    }
+                });
+            });
+        if cancel {
+            self.confirm = None;
+        }
+        if !go {
+            return;
+        }
+        match c {
+            Confirm::MapLocal => {
+                self.confirm = None;
+                let dir = crate::data::maplocal_dir();
+                match crate::data::delete_maplocal() {
+                    Ok(n) => {
+                        let before = self.settings.rules.len();
+                        self.settings.rules.retain(|r| !(r.kind == RuleKind::MapLocal && std::path::Path::new(&r.target).starts_with(&dir)));
+                        let removed = before - self.settings.rules.len();
+                        self.apply_settings();
+                        self.toast(format!("Deleted {n} Map Local files and {removed} rules"), false);
+                    }
+                    Err(e) => self.toast(format!("{}: {e}", dir.display()), true),
+                }
+                self.data_usage = crate::data::usage(&Settings::dir());
+            }
+            Confirm::All => {
+                self.wiping = true;
+                self.store.lock().recording = false;
+                self.store.clear();
+                ctx.forget_all_images();
+                let (tx, cert, ctx) = (self.tx.clone(), self.ca.cert_path.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    if sysproxy::ENABLED.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = sysproxy::set(false, 0);
+                    }
+                    let _ = tx.send(Msg::Wiped(crate::data::delete_all(&cert)));
+                    ctx.request_repaint();
+                });
+            }
+        }
+    }
+}
+
 impl Drop for App {
     fn drop(&mut self) {
         restore_system_proxy();
@@ -1604,6 +1769,7 @@ impl eframe::App for App {
         self.rules_window(&ctx);
         self.compose_window(&ctx);
         self.update_dialog(&ctx);
+        self.confirm_window(&ctx);
         for a in actions {
             self.run(a, &ctx);
         }
@@ -1919,10 +2085,46 @@ fn highlight(ui: &egui::Ui, text: &str, json: bool) -> LayoutJob {
 mod tests {
     use super::*;
 
+    /// Tests that build an App share PROXYKEPLER_HOME (process-wide): run them one at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Settings › Delete all data: confirm, then the config directory is gone.
+    #[test]
+    fn delete_all_data() {
+        use egui_kittest::kittest::Queryable;
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("proxykepler-wipe-{}", std::process::id()));
+        // SAFETY: test setup; the value is only read by Settings::dir.
+        unsafe { std::env::set_var("PROXYKEPLER_HOME", &home) };
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1360.0, 900.0])
+            .with_accessibility_check(false)
+            .build_eframe(|cc| App::new(cc));
+        h.state_mut().settings.port = 19555;
+        h.state_mut().apply_settings();
+        assert!(home.join("proxykepler-ca.key").exists() && home.join("settings.json").exists());
+        h.state_mut().open_settings();
+        h.run_steps(3);
+        h.get_by_label("Delete all data & quit…").click();
+        h.run_steps(3);
+        h.get_by_label_contains("Delete all proxykepler data");
+        h.get_by_label("Delete everything & quit").click();
+        for _ in 0..50 {
+            h.run_steps(1);
+            if !h.state().wiping {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!h.state().wiping);
+        assert!(!home.exists(), "config directory removed");
+    }
+
     /// Status bar badge appears only with a newer release and opens the dialog.
     #[test]
     fn update_badge_opens_dialog() {
         use egui_kittest::kittest::Queryable;
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let home = std::env::temp_dir().join(format!("proxykepler-upd-{}", std::process::id()));
         // SAFETY: test setup; the value is only read by Settings::dir.
         unsafe { std::env::set_var("PROXYKEPLER_HOME", &home) };
@@ -1949,6 +2151,7 @@ mod tests {
     #[ignore]
     fn screenshot() {
         let out = std::env::var("PROXYKEPLER_SHOT").expect("PROXYKEPLER_SHOT");
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let home = std::env::temp_dir().join(format!("proxykepler-shot-{}", std::process::id()));
         // SAFETY: single-threaded test setup, before anything reads the environment.
         unsafe { std::env::set_var("PROXYKEPLER_HOME", &home) };
@@ -2000,6 +2203,13 @@ mod tests {
             h.step();
         }
         h.render().expect("render").save(out.replace(".png", "-update.png")).unwrap();
+        h.state_mut().update.dialog = false;
+        h.state_mut().open_settings();
+        h.state_mut().confirm = Some(Confirm::All);
+        for _ in 0..8 {
+            h.step();
+        }
+        h.render().expect("render").save(out.replace(".png", "-data.png")).unwrap();
         let _ = std::fs::remove_dir_all(home);
     }
 }

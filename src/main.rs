@@ -4,6 +4,7 @@
 mod app;
 mod body;
 mod ca;
+mod data;
 mod proxy;
 mod settings;
 mod store;

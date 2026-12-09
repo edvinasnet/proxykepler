@@ -114,12 +114,11 @@ pub fn trust_ca(cert: &Path) -> Result<String, String> {
     }
     #[cfg(target_os = "linux")]
     {
+        // The path goes in as "$1", never spliced into the script text.
         let p = cert.to_string_lossy();
-        let script = format!(
-            "if [ -d /usr/local/share/ca-certificates ]; then cp '{p}' /usr/local/share/ca-certificates/proxykepler-ca.crt && update-ca-certificates; \
-             else cp '{p}' /etc/pki/ca-trust/source/anchors/proxykepler-ca.pem && update-ca-trust; fi"
-        );
-        run("pkexec", &["sh", "-c", &script])?;
+        let script = "if [ -d /usr/local/share/ca-certificates ]; then cp \"$1\" /usr/local/share/ca-certificates/proxykepler-ca.crt && update-ca-certificates; \
+                      else cp \"$1\" /etc/pki/ca-trust/source/anchors/proxykepler-ca.pem && update-ca-trust; fi";
+        run("pkexec", &["sh", "-c", script, "sh", p.as_ref()])?;
         Ok("CA added to the system store. Firefox keeps its own store: import it there too (Settings ▸ Certificates).".into())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]

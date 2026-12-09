@@ -113,10 +113,14 @@ impl Settings {
         std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
+    /// Written to a temporary file and renamed, so a crash mid-save can't leave a broken
+    /// file (which would also lose `system_proxy_left_on`).
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(Self::dir());
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(Self::path(), s);
+        let Ok(s) = serde_json::to_string_pretty(self) else { return };
+        let tmp = Self::dir().join("settings.json.tmp");
+        if std::fs::write(&tmp, s).is_ok() {
+            let _ = std::fs::rename(&tmp, Self::path());
         }
     }
 

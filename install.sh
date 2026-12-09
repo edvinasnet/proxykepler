@@ -65,6 +65,7 @@ if [ "$UNINSTALL" = 1 ]; then
   esac
   warn "settings and the root CA were kept in $cfg; delete it by hand if you want it gone"
   warn "a trusted CA stays trusted: remove \"proxykepler CA\" in Keychain Access (macOS) or the system store"
+  warn "(next time: ⚙ Settings › Data & privacy › Delete all data does both, before uninstalling)"
   exit 0
 fi
 

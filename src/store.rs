@@ -3,6 +3,7 @@
 use bytes::Bytes;
 use chrono::{DateTime, Local};
 use eframe::egui;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -132,7 +133,8 @@ pub fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str
 
 #[derive(Default)]
 pub struct Store {
-    pub flows: Vec<Flow>,
+    /// Ordered by id (ids only grow), so lookups can binary-search.
+    pub flows: VecDeque<Flow>,
     next_id: u64,
     pub recording: bool,
     /// Bumped on every change, so the UI can cache derived data.
@@ -180,10 +182,9 @@ impl Shared {
         s.next_id += 1;
         f.id = s.next_id;
         let id = f.id;
-        s.flows.push(f);
-        if s.flows.len() > MAX_FLOWS {
-            let extra = s.flows.len() - MAX_FLOWS;
-            s.flows.drain(..extra);
+        s.flows.push_back(f);
+        while s.flows.len() > MAX_FLOWS {
+            s.flows.pop_front();
         }
         Self::changed(&mut s);
         Some(id)

@@ -156,6 +156,8 @@ struct Row {
 }
 
 /// Decoded body ready for display.
+type RawKey = (bool, u64, usize, usize, State, usize);
+
 #[derive(Default)]
 struct BodyView {
     key: (u64, usize, bool),
@@ -241,6 +243,7 @@ pub struct App {
     body_mode: BodyMode,
     wrap: bool,
     req_view: BodyView,
+    raw_cache: Option<(RawKey, Arc<str>)>,
     resp_view: BodyView,
 
     sysproxy_on: bool,
@@ -323,6 +326,7 @@ impl App {
             body_mode: BodyMode::Pretty,
             wrap: true,
             req_view: BodyView::default(),
+            raw_cache: None,
             resp_view: BodyView::default(),
             sysproxy_on: false,
             sysproxy_busy: false,
@@ -439,7 +443,7 @@ impl App {
 
     // ------------------------------------------------------------------ data
 
-    fn refresh(&mut self) {
+    fn refresh(&mut self, ctx: &egui::Context) {
         let s = self.store.lock();
         self.listen_status.clone_from(&s.listen_status);
         self.listen_error.clone_from(&s.listen_error);
@@ -506,25 +510,47 @@ impl App {
 
         self.sel = self.selected.and_then(|id| s.flows.binary_search_by_key(&id, |f| f.id).ok().map(|i| s.flows[i].clone()));
         drop(s);
-        if self.sel.is_none() {
+        // A selection the filter hides would let ⌫ / ⌘R act on a request nobody can see.
+        if self.sel.is_none() || self.selected.is_some_and(|id| !self.rows.iter().any(|r| r.id == id)) {
             self.selected = None;
+            self.sel = None;
         }
-        if let Some(f) = &self.sel {
-            let done = f.state != State::Pending;
-            let key = (f.id, f.req_body.len(), true);
-            if self.req_view.key != key {
-                self.req_view = make_view(key, &f.req_headers, &f.req_body);
-            }
-            let key = (f.id, f.resp_body.len(), done);
-            if self.resp_view.key != key {
-                self.resp_view = make_view(key, &f.resp_headers, &f.resp_body);
-            }
+        let (req_key, resp_key) = match &self.sel {
+            Some(f) => ((f.id, f.req_body.len(), true), (f.id, f.resp_body.len(), f.state != State::Pending)),
+            None => Default::default(),
+        };
+        if self.req_view.key != req_key {
+            forget_image(ctx, "req_body", &self.req_view);
+            self.req_view = match &self.sel {
+                Some(f) => make_view(req_key, &f.req_headers, &f.req_body),
+                None => BodyView::default(),
+            };
+        }
+        if self.resp_view.key != resp_key {
+            forget_image(ctx, "resp_body", &self.resp_view);
+            self.resp_view = match &self.sel {
+                Some(f) => make_view(resp_key, &f.resp_headers, &f.resp_body),
+                None => BodyView::default(),
+            };
         }
     }
 
     fn flow(&self, id: u64) -> Option<Flow> {
         let s = self.store.lock();
         s.flows.binary_search_by_key(&id, |f| f.id).ok().map(|i| s.flows[i].clone())
+    }
+
+    /// Raw request / response text, rebuilt only when the flow changes (not every frame).
+    fn raw_text(&mut self, resp: bool, f: &Flow) -> Arc<str> {
+        let key = (resp, f.id, f.req_body.len(), f.resp_body.len(), f.state, f.resp_headers.len());
+        if let Some((k, t)) = &self.raw_cache
+            && *k == key
+        {
+            return t.clone();
+        }
+        let t: Arc<str> = if resp { body::raw_response(f) } else { body::raw_request(f) }.into();
+        self.raw_cache = Some((key, t.clone()));
+        t
     }
 
     fn select(&mut self, id: Option<u64>) {
@@ -614,8 +640,13 @@ impl App {
                     };
                     let dir = Settings::dir().join("maplocal");
                     let _ = std::fs::create_dir_all(&dir);
-                    let file = dir.join(format!("{}-{}.{ext}", sanitize(&f.host), f.id));
-                    let _ = std::fs::write(&file, data);
+                    // Flow ids restart every run: a timestamp keeps older rules' files intact.
+                    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%3f");
+                    let file = dir.join(format!("{}-{stamp}.{ext}", sanitize(&f.host)));
+                    if let Err(e) = std::fs::write(&file, data) {
+                        self.toast(format!("Map Local: {}: {e}", file.display()), true);
+                        return;
+                    }
                     let url = f.url();
                     self.settings.rules.push(Rule {
                         enabled: true,
@@ -675,12 +706,12 @@ impl App {
         if cmd_f {
             self.filter_focus = true;
         }
+        if typing {
+            return; // ⌘K / ⌫ … belong to the text field then
+        }
         if cmd_k {
             self.store.clear();
             ui.ctx().forget_all_images();
-        }
-        if typing {
-            return;
         }
         if (down || up) && !self.rows.is_empty() {
             let pos = self.selected.and_then(|id| self.rows.iter().position(|r| r.id == id));
@@ -770,11 +801,11 @@ impl App {
                 }
                 ui.menu_button("⬇ Export", |ui| {
                     if ui.button("HAR (shown requests)…").clicked() {
-                        self.export_har(true);
+                        self.export_har(true, ui.ctx());
                         ui.close();
                     }
                     if ui.button("HAR (all requests)…").clicked() {
-                        self.export_har(false);
+                        self.export_har(false, ui.ctx());
                         ui.close();
                     }
                 });
@@ -803,20 +834,27 @@ impl App {
         });
     }
 
-    fn export_har(&mut self, shown_only: bool) {
+    fn export_har(&mut self, shown_only: bool, ctx: &egui::Context) {
         let ids: std::collections::HashSet<u64> = self.rows.iter().map(|r| r.id).collect();
-        let text = {
-            let s = self.store.lock();
-            let flows: Vec<&Flow> = s.flows.iter().filter(|f| !shown_only || ids.contains(&f.id)).collect();
-            body::har(&flows)
-        };
         let name = format!("proxykepler-{}.har", chrono::Local::now().format("%Y%m%d-%H%M%S"));
-        if let Some(p) = rfd::FileDialog::new().set_file_name(&name).add_filter("HAR", &["har"]).save_file() {
-            match std::fs::write(&p, text) {
-                Ok(()) => self.toast(format!("Exported {}", p.display()), false),
-                Err(e) => self.toast(format!("{}: {e}", p.display()), true),
-            }
-        }
+        let Some(p) = rfd::FileDialog::new().set_file_name(&name).add_filter("HAR", &["har"]).save_file() else { return };
+        // Copy the flows out (bodies are shared `Bytes`) so the proxy isn't blocked while
+        // bodies are decoded; build and write the file off the UI thread.
+        let flows: Vec<Flow> = {
+            let s = self.store.lock();
+            s.flows.iter().filter(|f| !shown_only || ids.contains(&f.id)).cloned().collect()
+        };
+        self.toast(format!("Exporting {} requests…", flows.len()), false);
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let refs: Vec<&Flow> = flows.iter().collect();
+            let msg = match std::fs::write(&p, body::har(&refs)) {
+                Ok(()) => Msg::Toast(format!("Exported {}", p.display())),
+                Err(e) => Msg::Error(format!("{}: {e}", p.display())),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -1133,7 +1171,10 @@ impl App {
                     kv_grid(ui, "req_cg", &c);
                 }
             }),
-            ReqTab::Raw => text_block(ui, "req_raw", &body::raw_request(f)),
+            ReqTab::Raw => {
+                let text = self.raw_text(false, f);
+                text_block(ui, "req_raw", &text);
+            }
         }
     }
 
@@ -1188,7 +1229,10 @@ impl App {
                     ui.separator();
                 }
             }),
-            RespTab::Raw => text_block(ui, "resp_raw", &body::raw_response(f)),
+            RespTab::Raw => {
+                let text = self.raw_text(true, f);
+                text_block(ui, "resp_raw", &text);
+            }
         }
     }
 
@@ -1221,7 +1265,16 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut d.port).desired_width(80.0));
                 ui.end_row();
                 ui.label("Listen");
-                ui.checkbox(&mut d.s.listen_lan, "on all interfaces (phones, other machines on the LAN)");
+                ui.vertical(|ui| {
+                    ui.checkbox(&mut d.s.listen_lan, "on all interfaces (phones, other machines on the LAN)");
+                    if d.s.listen_lan {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            "No password: anyone on this network can send traffic through this computer \
+                             (this computer's localhost stays off limits to them). Use trusted networks only.",
+                        );
+                    }
+                });
                 ui.end_row();
                 ui.label("HTTPS");
                 ui.checkbox(&mut d.s.ssl_proxying, "decrypt HTTPS (SSL proxying)");
@@ -1737,7 +1790,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.update.poll(&ctx);
         self.pump(&ctx);
-        self.refresh();
+        self.refresh(&ctx);
         let mut actions = Vec::new();
         self.shortcuts(ui, &mut actions);
         let dark = ui.visuals().dark_mode;
@@ -1906,6 +1959,17 @@ fn floor_char(s: &str, mut i: usize) -> usize {
     i
 }
 
+fn image_uri(id: &str, v: &BodyView) -> String {
+    format!("bytes://{id}/{}-{}.img", v.key.0, v.key.1)
+}
+
+/// Frees egui's decoded copy of a body image that is no longer shown.
+fn forget_image(ctx: &egui::Context, id: &str, v: &BodyView) {
+    if v.image.is_some() {
+        ctx.forget_image(&image_uri(id, v));
+    }
+}
+
 fn make_view(key: (u64, usize, bool), headers: &[(String, String)], raw: &Bytes) -> BodyView {
     let mut v = BodyView { key, ..Default::default() };
     if !key.2 {
@@ -1980,7 +2044,7 @@ fn body_ui(ui: &mut egui::Ui, id: &str, v: &mut BodyView, mode: &mut BodyMode, w
     });
     if kind == BodyKind::Image {
         scroll(ui, id, |ui| {
-            let uri = format!("bytes://{id}/{}-{}.img", v.key.0, v.key.1);
+            let uri = image_uri(id, v);
             ui.add(egui::Image::from_bytes(uri, v.image.clone().unwrap_or_else(|| Arc::from(&[][..]))).max_width(ui.available_width()).fit_to_original_size(1.0));
         });
         return;

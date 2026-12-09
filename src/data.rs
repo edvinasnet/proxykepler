@@ -88,14 +88,33 @@ pub fn untrust_ca(cert: &Path) -> Vec<String> {
     notes
 }
 
-/// Everything: trust store entry, then the whole config directory.
+/// Files proxykepler creates in its config directory (besides `maplocal/`).
+pub const OWN_FILES: [&str; 5] =
+    ["settings.json", "settings.json.tmp", "proxykepler-ca.pem", "proxykepler-ca.key", "proxykepler-bundle.pem"];
+
+/// Everything: trust store entry, then proxykepler's own files. The directory itself only
+/// goes when nothing else is left in it (`PROXYKEPLER_HOME` may point at a shared folder).
 pub fn delete_all(cert: &Path) -> Result<Vec<String>, String> {
+    delete_all_in(&Settings::dir(), cert)
+}
+
+fn delete_all_in(dir: &Path, cert: &Path) -> Result<Vec<String>, String> {
     let mut notes = untrust_ca(cert);
-    let dir = Settings::dir();
-    match std::fs::remove_dir_all(&dir) {
+    let gone = |r: std::io::Result<()>| match r {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    for name in OWN_FILES {
+        let p = dir.join(name);
+        gone(std::fs::remove_file(&p)).map_err(|e| err(&p, e))?;
+    }
+    let ml = dir.join("maplocal");
+    gone(std::fs::remove_dir_all(&ml)).map_err(|e| err(&ml, e))?;
+    match std::fs::remove_dir(dir) {
         Ok(()) => notes.push(format!("deleted {}", dir.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("{}: {e}", dir.display())),
+        Err(_) => notes.push(format!("deleted proxykepler's files; kept {} (it has other files)", dir.display())),
     }
     Ok(notes)
 }
@@ -113,5 +132,21 @@ mod tests {
         assert_eq!(usage(&d), (2, 8));
         std::fs::remove_dir_all(&d).unwrap();
         assert_eq!(usage(&d), (0, 0));
+    }
+
+    #[test]
+    fn delete_all_keeps_foreign_files() {
+        let d = std::env::temp_dir().join(format!("pk-wipe-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("maplocal")).unwrap();
+        for f in OWN_FILES {
+            std::fs::write(d.join(f), b"x").unwrap();
+        }
+        std::fs::write(d.join("maplocal/a.json"), b"{}").unwrap();
+        std::fs::write(d.join("notes.txt"), b"mine").unwrap();
+        delete_all_in(&d, &d.join("proxykepler-ca.pem")).unwrap();
+        assert_eq!(usage(&d), (1, 4), "only the foreign file is left");
+        std::fs::remove_file(d.join("notes.txt")).unwrap();
+        delete_all_in(&d, &d.join("proxykepler-ca.pem")).unwrap();
+        assert!(!d.exists(), "empty directory removed");
     }
 }

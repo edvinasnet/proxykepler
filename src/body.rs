@@ -12,6 +12,19 @@ pub enum BodyKind {
     Binary,
 }
 
+/// Decoded bodies larger than this are refused (decompression bombs).
+pub const DECODE_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// Reads `r` to the end, failing once more than [`DECODE_LIMIT`] bytes come out.
+fn read_limited(r: impl Read, what: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    r.take(DECODE_LIMIT + 1).read_to_end(&mut out).map_err(|e| format!("{what}: {e}"))?;
+    if out.len() as u64 > DECODE_LIMIT {
+        return Err(format!("{what}: decoded body is larger than {} MB — showing raw bytes", DECODE_LIMIT >> 20));
+    }
+    Ok(out)
+}
+
 /// Undo Content-Encoding (gzip, deflate, br). Returns the input on unknown encodings.
 pub fn decode(headers: &[(String, String)], body: &[u8]) -> Result<Vec<u8>, String> {
     let enc = header(headers, "content-encoding").unwrap_or("").to_ascii_lowercase();
@@ -19,26 +32,13 @@ pub fn decode(headers: &[(String, String)], body: &[u8]) -> Result<Vec<u8>, Stri
     // Applied in order, so undo in reverse.
     for e in enc.split(',').map(str::trim).filter(|e| !e.is_empty()).rev() {
         data = match e {
-            "gzip" | "x-gzip" => {
-                let mut out = Vec::new();
-                flate2::read::MultiGzDecoder::new(&data[..]).read_to_end(&mut out).map_err(|e| format!("gzip: {e}"))?;
-                out
-            }
-            "deflate" => {
-                let mut out = Vec::new();
-                if flate2::read::ZlibDecoder::new(&data[..]).read_to_end(&mut out).is_err() {
-                    out.clear();
-                    flate2::read::DeflateDecoder::new(&data[..])
-                        .read_to_end(&mut out)
-                        .map_err(|e| format!("deflate: {e}"))?;
-                }
-                out
-            }
-            "br" => {
-                let mut out = Vec::new();
-                brotli::Decompressor::new(&data[..], 4096).read_to_end(&mut out).map_err(|e| format!("brotli: {e}"))?;
-                out
-            }
+            "gzip" | "x-gzip" => read_limited(flate2::read::MultiGzDecoder::new(&data[..]), "gzip")?,
+            "deflate" => match read_limited(flate2::read::ZlibDecoder::new(&data[..]), "deflate") {
+                Ok(out) => out,
+                Err(e) if e.contains("larger than") => return Err(e),
+                Err(_) => read_limited(flate2::read::DeflateDecoder::new(&data[..]), "deflate")?,
+            },
+            "br" => read_limited(brotli::Decompressor::new(&data[..], 4096), "brotli")?,
             "identity" => data,
             other => return Err(format!("unsupported content-encoding \"{other}\" — showing raw bytes")),
         };
@@ -157,7 +157,7 @@ fn sh_quote(s: &str) -> String {
 pub fn curl(f: &Flow) -> String {
     let mut parts = vec!["curl".to_string()];
     if f.method != "GET" {
-        parts.push(format!("-X {}", f.method));
+        parts.push(format!("-X {}", sh_quote(&f.method)));
     }
     parts.push(sh_quote(&f.url()));
     for (k, v) in &f.req_headers {
@@ -277,6 +277,27 @@ fn base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decompression_bomb_is_refused() {
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        let zeros = vec![0u8; 1 << 20];
+        for _ in 0..(DECODE_LIMIT >> 20) + 1 {
+            gz.write_all(&zeros).unwrap();
+        }
+        let bomb = gz.finish().unwrap();
+        let h = vec![("Content-Encoding".to_string(), "gzip".to_string())];
+        let err = decode(&h, &bomb).unwrap_err();
+        assert!(err.contains("larger than"), "{err}");
+    }
+
+    #[test]
+    fn curl_quotes_the_method() {
+        let mut f = Flow::new(Kind::Http, "GET`touch /tmp/x`", "http", "a.com", 80, "/");
+        f.req_headers = vec![];
+        assert!(curl(&f).contains("-X 'GET`touch /tmp/x`'"));
+    }
     use std::io::Write;
 
     #[test]

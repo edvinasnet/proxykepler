@@ -3,16 +3,17 @@
 
 use crate::ca::Ca;
 use crate::settings::{Rule, RuleKind, Settings};
-use crate::store::{Flow, Kind, Shared, State, append_capped};
+use crate::store::{BODY_CAP, Flow, Kind, Shared, State, append_capped};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, Empty, Full, StreamBody, combinators::BoxBody};
+use hyper::body::Body as _;
 use hyper::body::{Frame, Incoming};
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
@@ -99,7 +100,7 @@ pub async fn serve(proxy: Arc<Proxy>, addr: SocketAddr) {
 /// Requests arriving at the proxy port itself (absolute-form URI or CONNECT).
 async fn handle(proxy: Arc<Proxy>, req: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
     if req.method() == Method::CONNECT {
-        return connect(proxy, req, peer);
+        return connect(proxy, req, peer).await;
     }
     let uri = req.uri().clone();
     let Some(host) = uri.host().map(str::to_owned) else {
@@ -154,9 +155,12 @@ fn split_authority(auth: &str, default_port: u16) -> (String, u16) {
     }
 }
 
-fn connect(proxy: Arc<Proxy>, req: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
+async fn connect(proxy: Arc<Proxy>, req: Request<Incoming>, peer: SocketAddr) -> Response<Body> {
     let auth = req.uri().authority().map(|a| a.to_string()).unwrap_or_default();
     let (host, port) = split_authority(&auth, 443);
+    if let Some(r) = deny_loopback(&proxy, "CONNECT", "tunnel", &host, port, "", peer).await {
+        return r;
+    }
     tokio::spawn(async move {
         let upgraded = match hyper::upgrade::on(req).await {
             Ok(u) => TokioIo::new(u),
@@ -239,6 +243,53 @@ where
     (up.load(Ordering::Relaxed), down.load(Ordering::Relaxed))
 }
 
+/// Loopback, also as an IPv4-mapped IPv6 address, or "any" (0.0.0.0 / ::).
+fn is_local_ip(ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    ip.is_loopback() || ip.is_unspecified()
+}
+
+/// Does `host` point at this computer's loopback interface?
+async fn targets_loopback(host: &str, port: u16) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return is_local_ip(ip);
+    }
+    match tokio::net::lookup_host((h.as_str(), port)).await {
+        Ok(mut addrs) => addrs.any(|a| is_local_ip(a.ip())),
+        Err(_) => false,
+    }
+}
+
+/// Clients on other machines (proxy listening on the LAN) may not use the proxy to reach
+/// services that only listen on this computer's loopback interface.
+async fn deny_loopback(
+    proxy: &Proxy,
+    method: &str,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    peer: SocketAddr,
+) -> Option<Response<Body>> {
+    if is_local_ip(peer.ip()) || !targets_loopback(host, port).await {
+        return None;
+    }
+    let mut f = Flow::new(Kind::Http, method, scheme, host, port, path);
+    f.client = peer.to_string();
+    f.tag = Some("denied".into());
+    f.status = Some(403);
+    fail(&mut f, format!("{peer} is not on this computer: it may not reach {host} (loopback) through the proxy"));
+    proxy.store.add(f);
+    Some(error_response(StatusCode::FORBIDDEN, "proxykepler: clients on the network may not reach this computer's localhost"))
+}
+
 fn fail(f: &mut Flow, msg: String) {
     f.state = State::Failed;
     f.error = Some(msg);
@@ -316,8 +367,18 @@ where
     let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
         let (proxy, host) = (proxy.clone(), host.clone());
         async move {
-            // Origin-form inside the tunnel; the Host header may name a virtual host.
-            let host = req.uri().host().map(str::to_owned).unwrap_or(host);
+            // Origin-form inside the tunnel: the Host header names the site (the CONNECT
+            // target may be an IP address or another name for the same server).
+            let host = req
+                .uri()
+                .host()
+                .map(str::to_owned)
+                .or_else(|| {
+                    let h = req.headers().get("host")?.to_str().ok()?;
+                    let (h, _) = split_authority(h.trim(), port);
+                    (!h.is_empty()).then_some(h)
+                })
+                .unwrap_or(host);
             if host.eq_ignore_ascii_case(CERT_HOST) {
                 return Ok::<_, Infallible>(info_page(&proxy, req.uri().path()));
             }
@@ -345,6 +406,26 @@ const HOP_BY_HOP: [&str; 9] = [
 
 fn is_hop(name: &str) -> bool {
     HOP_BY_HOP.iter().any(|h| h.eq_ignore_ascii_case(name))
+}
+
+/// Copies end-to-end headers: drops hop-by-hop ones, those the Connection header names, and `skip`.
+fn end_to_end(src: &HeaderMap, skip: &[&str]) -> HeaderMap {
+    let listed: Vec<String> = src
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut out = HeaderMap::new();
+    for (k, v) in src {
+        let name = k.as_str();
+        if !is_hop(name) && !skip.contains(&name) && !listed.iter().any(|l| l == name) {
+            out.append(k.clone(), v.clone());
+        }
+    }
+    out
 }
 
 pub fn header_pairs(h: &HeaderMap) -> Vec<(String, String)> {
@@ -397,22 +478,39 @@ async fn forward(
         return websocket(proxy, req, client_upgrade, scheme, host, port, id).await;
     }
 
+    if let Some(r) = deny_loopback(&proxy, req.method().as_str(), scheme, host, port, &path, peer).await {
+        return r;
+    }
+
     let (parts, body) = req.into_parts();
-    let body = match body.collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(e) => {
-            fail(&mut f, format!("reading request body: {e}"));
-            proxy.store.add(f);
-            return error_response(StatusCode::BAD_REQUEST, "could not read request body");
+    // Small bodies of known size are read first (simple, retryable); anything else streams
+    // upstream as it arrives while a capped copy is kept for the inspector.
+    let small = body.size_hint().exact().is_some_and(|n| n <= BODY_CAP as u64);
+    let mut streamed = None;
+    let body = if small {
+        match body.collect().await {
+            Ok(b) => {
+                f.req_body = b.to_bytes();
+                reqwest::Body::from(f.req_body.clone())
+            }
+            Err(e) => {
+                fail(&mut f, format!("reading request body: {e}"));
+                proxy.store.add(f);
+                return error_response(StatusCode::BAD_REQUEST, "could not read request body");
+            }
         }
+    } else {
+        streamed = Some(body);
+        reqwest::Body::from(Bytes::new())
     };
-    let mut kept = Vec::new();
-    f.req_truncated = !append_capped(&mut kept, &body);
-    f.req_body = if f.req_truncated { Bytes::from(kept) } else { body.clone() };
     let url = f.url();
     let settings = proxy.settings();
     let rule = settings.rule_for(&url).cloned();
     let id = proxy.store.add(f);
+    let body = match streamed {
+        Some(incoming) => request_tee(proxy.store.clone(), id, incoming),
+        None => body,
+    };
 
     let mut target_url = url.clone();
     if let Some(rule) = rule {
@@ -434,15 +532,45 @@ async fn forward(
         }
     }
 
-    let mut headers = HeaderMap::new();
-    for (k, v) in parts.headers.iter() {
-        if !is_hop(k.as_str()) && k != "host" {
-            headers.append(k.clone(), v.clone());
-        }
-    }
+    let headers = end_to_end(&parts.headers, &["host"]);
     let head = parts.method == Method::HEAD;
     let rb = proxy.client().request(parts.method, &target_url).headers(headers).body(body);
     send_upstream(proxy, id, rb, head).await
+}
+
+/// Streams a request body upstream and keeps a capped copy; the flow gets it at the end.
+fn request_tee(store: Shared, id: Option<u64>, incoming: Incoming) -> reqwest::Body {
+    struct Tee {
+        store: Shared,
+        id: Option<u64>,
+        buf: Vec<u8>,
+        truncated: bool,
+    }
+    impl Drop for Tee {
+        fn drop(&mut self) {
+            let (buf, truncated) = (std::mem::take(&mut self.buf), self.truncated);
+            self.store.update(self.id, |f| {
+                f.req_body = Bytes::from(buf);
+                f.req_truncated = truncated;
+            });
+        }
+    }
+    let tee = Tee { store, id, buf: Vec::new(), truncated: false };
+    let stream = futures_util::stream::unfold((incoming, tee), |(mut body, mut tee)| async move {
+        loop {
+            match body.frame().await? {
+                Ok(frame) => {
+                    let Ok(data) = frame.into_data() else { continue }; // trailers
+                    if !tee.truncated && !append_capped(&mut tee.buf, &data) {
+                        tee.truncated = true;
+                    }
+                    return Some((Ok::<_, std::io::Error>(data), (body, tee)));
+                }
+                Err(e) => return Some((Err(std::io::Error::other(e)), (body, tee))),
+            }
+        }
+    });
+    reqwest::Body::wrap_stream(stream)
 }
 
 /// `https://a.com/v1/x?y` + `http://localhost:3000` → `http://localhost:3000/v1/x?y`.
@@ -523,12 +651,7 @@ async fn send_upstream(proxy: Arc<Proxy>, id: Option<u64>, rb: reqwest::RequestB
     };
     let status = resp.status();
     let version = resp.version();
-    let mut headers = HeaderMap::new();
-    for (k, v) in resp.headers() {
-        if !is_hop(k.as_str()) {
-            headers.append(k.clone(), v.clone());
-        }
-    }
+    let headers = end_to_end(resp.headers(), &[]);
     let pairs = header_pairs(&headers);
     proxy.store.update(id, |f| {
         f.status = Some(status.as_u16());
@@ -884,6 +1007,29 @@ mod tests {
         assert_eq!(split_authority("a.com:8443", 443), ("a.com".into(), 8443));
         assert_eq!(split_authority("a.com", 443), ("a.com".into(), 443));
         assert_eq!(split_authority("[::1]:9000", 443), ("::1".into(), 9000));
+    }
+
+    #[tokio::test]
+    async fn loopback_targets() {
+        for h in ["localhost", "LOCALHOST.", "x.localhost", "127.0.0.1", "127.8.9.1", "[::1]", "::ffff:127.0.0.1", "0.0.0.0"] {
+            assert!(targets_loopback(h, 80).await, "{h}");
+        }
+        for h in ["10.0.0.1", "192.168.1.5", "8.8.8.8"] {
+            assert!(!targets_loopback(h, 80).await, "{h}");
+        }
+        assert!(is_local_ip("::ffff:127.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn connection_listed_headers_are_dropped() {
+        let mut h = HeaderMap::new();
+        h.insert("connection", HeaderValue::from_static("keep-alive, X-Secret"));
+        h.insert("x-secret", HeaderValue::from_static("1"));
+        h.insert("host", HeaderValue::from_static("a"));
+        h.insert("accept", HeaderValue::from_static("*/*"));
+        let out = end_to_end(&h, &["host"]);
+        assert_eq!(out.len(), 1);
+        assert!(out.contains_key("accept"));
     }
 
     #[test]

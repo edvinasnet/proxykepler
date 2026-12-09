@@ -77,4 +77,7 @@ cargo test
 PROXYKEPLER_SHOT=/tmp/shot.png cargo test screenshot -- --ignored   # offscreen UI render
 ```
 
+## License
+
+MIT — see [LICENSE](LICENSE).
 Fonts: Inter and JetBrains Mono (SIL Open Font License 1.1, see `assets/fonts/`).
